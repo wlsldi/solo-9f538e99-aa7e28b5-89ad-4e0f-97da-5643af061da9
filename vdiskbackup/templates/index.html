@@ -86,10 +86,28 @@
         <button id="btn-abort" class="danger" disabled>中止</button>
         <button id="btn-retry" class="ghost" disabled>重跑上次失败/中止</button>
       </div>
+
+      <div class="row baseline-row">
+        <label class="inline baseline-pick">
+          重建基准
+          <select id="baseline-mode">
+            <option value="auto">自动：链完整走原增量；断链自动改用最近完整链补齐</option>
+            <option value="chain">以最近一份链齐全的备份为基准（按块值差异补齐）</option>
+            <option value="zero">从全零盘另起一条链（导出全部非零块）</option>
+          </select>
+        </label>
+        <span id="baseline-hint" class="muted"></span>
+      </div>
+
       <p class="hint muted">
-        开始即冻结增量：只导出「上次成功备份开跑 → 本次开跑」之间写过的块，正文取本次开跑时的值；
+        开始即冻结增量：只导出「基准开跑 → 本次开跑」之间与基准块值不同的块，正文取本次开跑时的值；
+        基准号按实际选择记录（链完整时就是最近成功备份，沿用脏标记增量）。
         导出期间的新写入照常入库，留给下次。
       </p>
+
+      <div id="chain-banner" class="chain-banner chain-unknown" role="status" aria-live="polite">
+        正在检查包链…
+      </div>
 
       <div class="progress">
         <div class="bar"><span id="bar-fill"></span></div>
@@ -132,10 +150,10 @@
 
       <div class="download-box">
         <div>
-          <span class="metric-label">可下载包（成功后才有新包；中止/失败保留旧包）</span>
+          <span class="metric-label">默认下载（自动选包链齐全的最新备份；中止/失败保留的旧包仍可在记录表按编号下载）</span>
           <div id="download-info" class="muted">暂无成功备份</div>
         </div>
-        <a id="btn-download" class="button disabled" href="#" aria-disabled="true">下载增量包</a>
+        <a id="btn-download" class="button disabled" href="/download" aria-disabled="true">下载默认增量包</a>
       </div>
     </section>
 
@@ -144,12 +162,12 @@
       <table>
         <thead>
           <tr>
-            <th>#</th><th>基准</th><th>状态</th><th>块数</th>
-            <th>导出耗时</th><th>写盘耗时</th><th>留存峰值</th><th>RSS 峰值</th><th>说明</th>
+            <th>#</th><th>基准</th><th>包链</th><th>状态</th><th>块数</th>
+            <th>导出耗时</th><th>写盘耗时</th><th>留存峰值</th><th>RSS 峰值</th><th>说明 / 下载</th>
           </tr>
         </thead>
         <tbody id="history-body">
-          <tr><td colspan="9" class="muted">暂无记录</td></tr>
+          <tr><td colspan="10" class="muted">暂无记录</td></tr>
         </tbody>
       </table>
     </section>

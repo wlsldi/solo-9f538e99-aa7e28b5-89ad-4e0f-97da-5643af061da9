@@ -7,12 +7,17 @@ GET  /api/disk             block list, dirty flags, revision counters
 GET  /api/block/<id>       one block, hex + legible body
 PUT  /api/block/<id>       write one block (JSON {"data": "..."} or raw body)
 POST /api/backup/start     start one backup (single-flight), optional delay_ms/retry
+                           and baseline: "auto" (chain-aware default) | "chain"
+                           (newest complete chain, value-diff rebuild) | "zero"
+                           (fresh all-zero chain) | an integer backup id
 POST /api/backup/delay     change per-block throttle of the running export
 POST /api/backup/pause     pause the running export
 POST /api/backup/resume    resume a paused export
 POST /api/backup/abort     abort the running export (keeps the old package)
-GET  /api/status           live export progress + metrics + download info
-GET  /download[?id=N]      download the latest (or a given) successful package
+GET  /api/status           live export progress + metrics + chain report + download
+GET  /api/chain            package-chain integrity report (registered paths)
+GET  /download[?id=N]      default = newest backup with a complete chain;
+                           ?id=N downloads that specific existing package
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from werkzeug.exceptions import BadRequest
 
 from .db import BLOCK_COUNT, BLOCK_SIZE, Store
 from .engine import BackupManager
+from . import chain
 
 def create_app(config: dict[str, Any] | None = None) -> Flask:
     cfg = {
@@ -155,8 +161,53 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         except (TypeError, ValueError):
             return _error(400, "delay_ms must be an integer")
         retry = bool(data.get("retry", False))
+        # Baseline selection: the page sends "auto"|"chain"|"zero"; the API
+        # also accepts an explicit backup id (baseline/base/base_id/...).
+        baseline: str | int | None = None
+        explicit_id = (
+            data.get("base_id")
+            if data.get("base_id") is not None
+            else data.get("baseline_id", data.get("baseline_backup_id"))
+        )
+        if explicit_id is not None:
+            try:
+                baseline = int(explicit_id)
+            except (TypeError, ValueError):
+                return _error(400, "base_id must be an integer backup id")
+        else:
+            raw_baseline = data.get("baseline")
+            if raw_baseline is None:
+                raw_baseline = data.get("base", data.get("start_from"))
+            if raw_baseline is not None:
+                if isinstance(raw_baseline, bool):
+                    return _error(400, "baseline must be a string or backup id")
+                if isinstance(raw_baseline, int):
+                    baseline = raw_baseline
+                else:
+                    text = str(raw_baseline).strip().lower().replace("-", "_")
+                    aliases = {
+                        "latest_complete": "chain", "complete": "chain",
+                        "chain_complete": "chain", "baseline_chain": "chain",
+                        "newest_complete": "chain",
+                        "full": "zero", "zero_disk": "zero",
+                        "from_zero": "zero", "zero": "zero",
+                        "auto": "auto", "dirty": "auto",
+                        "latest": "auto", "latest_success": "auto",
+                    }
+                    baseline = aliases.get(text, text)
+                    if isinstance(baseline, str) and baseline.isdigit():
+                        baseline = int(baseline)
+                    elif baseline not in chain.ALLOWED_BASELINE:
+                        return _error(
+                            400,
+                            "baseline must be 'auto' (chain-aware default), "
+                            "'chain' (newest complete chain), 'zero' "
+                            "(fresh zero-disk chain), or an integer backup id",
+                        )
         try:
-            status = manager.start(delay_ms=delay_ms, retry=retry)
+            status = manager.start(
+                delay_ms=delay_ms, retry=retry, baseline=baseline
+            )
         except RuntimeError as exc:
             return _error(409, str(exc))
         except ValueError as exc:
@@ -199,7 +250,18 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         data = manager.status()
         data["disk"] = _disk_summary(store)
         data["history"] = [_public_history(h) for h in store.history(limit=12)]
+        # Convenience aliases for chain-aware clients and the console.
+        chain_info = data.get("chain") or {}
+        latest_chain = chain_info.get("latest_chain") or {}
+        data["chain_complete"] = bool(latest_chain.get("complete"))
+        data["chain_missing"] = latest_chain.get("missing") or []
+        data["default_download_id"] = chain_info.get("default_id")
         return jsonify({"ok": True, **data})
+
+    @app.get("/api/chain")
+    def api_chain():
+        """Package-chain integrity report (registered paths only)."""
+        return jsonify({"ok": True, "chain": chain.analyze(store)})
 
     # -------------------------------------------------------------- download
     @app.get("/download")
@@ -208,14 +270,39 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
         if wanted is not None:
             pkg = store.successful_package(wanted)
             if pkg is None:
+                row = store.backup_by_id(wanted)
+                if row is not None and row.get("status") == "success":
+                    return abort(
+                        404,
+                        description=f"backup #{wanted} registered package is "
+                                    f"missing: {row.get('package')}",
+                    )
                 return abort(404, description="no successful package for that id")
         else:
-            pkg = store.previous_package()
+            # Default download: the newest successful backup whose *whole*
+            # registered chain exists.  A tip whose chain has a missing
+            # intermediate ZIP is never served as the default.
+            info = chain.analyze(store)
+            default_id = info["default_id"]
+            pkg = store.backup_by_id(default_id) if default_id is not None else None
             if pkg is None:
-                return abort(404, description="no successful package yet")
+                latest_id = info.get("latest_success_id")
+                if latest_id is None:
+                    return abort(404, description="no successful backup yet")
+                latest_chain = info.get("latest_chain") or {}
+                missing = latest_chain.get("missing") or []
+                details = "; ".join(
+                    f"#{m.get('id')} ({m.get('file') or m.get('reason')})"
+                    for m in missing
+                ) or "unknown"
+                return abort(
+                    404,
+                    description="no backup has a complete package chain; "
+                                f"newest success #{latest_id} is missing link(s): {details}",
+                )
         path = Path(pkg["package"])
         if not path.exists():
-            return abort(404, description="package file is missing")
+            return abort(404, description=f"package file is missing: {path}")
         return send_file(
             path,
             mimetype="application/zip",
@@ -226,9 +313,10 @@ def create_app(config: dict[str, Any] | None = None) -> Flask:
 
     # -------------------------------------------------------------- errors
     @app.errorhandler(404)
-    def not_found(_exc):
+    def not_found(exc):
         if request.path.startswith("/api/") or request.path == "/download":
-            return jsonify({"ok": False, "error": "not found"}), 404
+            return jsonify({"ok": False, "error": getattr(exc, "description", "not found")
+                            or "not found"}), 404
         return render_template("index.html", block_count=BLOCK_COUNT,
                                block_size=BLOCK_SIZE), 404
 

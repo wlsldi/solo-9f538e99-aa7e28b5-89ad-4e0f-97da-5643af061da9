@@ -250,3 +250,78 @@ tr.status-success td { color: var(--text); }
 
 .muted { color: var(--muted); }
 .hint { font-size: 12px; margin: 10px 0 0; }
+
+/* ------------------------------------------------------- chain health UI */
+.baseline-row { margin-top: 10px; }
+.baseline-pick { flex-wrap: wrap; }
+.baseline-pick select { min-width: min(520px, 100%); flex: 1 1 320px; }
+#baseline-hint { font-size: 12px; }
+
+.chain-banner {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #0b0e12;
+  font-size: 13px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+.chain-banner.chain-ok { border-color: rgba(62, 207, 142, .45); background: rgba(62, 207, 142, .07); }
+.chain-banner.chain-bad { border-color: rgba(229, 83, 75, .55); background: rgba(229, 83, 75, .08); }
+.chain-banner.chain-warn { border-color: rgba(227, 179, 65, .5); background: rgba(227, 179, 65, .07); }
+.chain-banner.chain-neutral, .chain-banner.chain-unknown { color: var(--muted); }
+.chain-title { font-weight: 700; color: var(--bad); margin-bottom: 6px; }
+.chain-banner.chain-ok .chain-title, .chain-banner.chain-ok strong { color: var(--ok); }
+.chain-missing { margin: 6px 0 8px; padding-left: 20px; }
+.chain-missing li { margin: 3px 0; }
+.chain-missing code, .chain-path code {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+.chain-path {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.chain-node {
+  border-radius: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  white-space: nowrap;
+}
+.chain-node.chain-ok-node { color: var(--ok); border-color: rgba(62, 207, 142, .4); }
+.chain-node.chain-broken {
+  color: #ffb4ae;
+  border-color: rgba(229, 83, 75, .6);
+  background: rgba(229, 83, 75, .14);
+  font-weight: 700;
+}
+.chain-node.chain-zero { color: var(--accent); border-color: rgba(77, 163, 255, .4); }
+.chain-arrow { color: var(--muted); }
+.chain-guidance { margin-top: 8px; color: var(--text); }
+.chain-guidance strong { color: var(--warn); }
+
+.chain-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.chain-badge.chain-ok { color: var(--ok); border-color: rgba(62, 207, 142, .45); background: rgba(62, 207, 142, .08); }
+.chain-badge.chain-bad { color: #ffb4ae; border-color: rgba(229, 83, 75, .55); background: rgba(229, 83, 75, .1); }
+.chain-badge.chain-na { color: var(--muted); }
+a.row-dl { color: var(--accent); text-decoration: none; margin-left: 8px; white-space: nowrap; }
+a.row-dl:hover { text-decoration: underline; }

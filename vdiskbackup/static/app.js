@@ -42,6 +42,9 @@
     mRssSub: $("m-rss-sub"),
     mBlocks: $("m-blocks"),
     statusLine: $("status-line"),
+    chainBanner: $("chain-banner"),
+    baselineMode: $("baseline-mode"),
+    baselineHint: $("baseline-hint"),
     downloadInfo: $("download-info"),
     btnDownload: $("btn-download"),
     historyBody: $("history-body"),
@@ -284,11 +287,14 @@
 
     if (s.error) statusMsg(`错误：${s.error}`, "error");
     else if (s.phase === "success") statusMsg("备份成功，增量包已生成并发布。", "ok");
-    else if (s.phase === "aborted") statusMsg("已中止：旧包仍可下载；可重跑并用原基准。", "info");
+    else if (s.phase === "aborted") statusMsg("已中止：旧包仍可下载；重跑会按当前包链选择基准。", "info");
+    else if (s.phase === "failed") statusMsg("导出失败：旧包仍可下载；重跑会按当前包链选择基准。", "error");
+    else if (s.plan_message) statusMsg(s.plan_message, "info");
     else statusMsg(`状态：${s.phase} · ${s.message || ""}`, "info");
 
-    renderDownload(data.download, s);
-    renderHistory(data.history || []);
+    renderChain(data.chain);
+    renderDownload(data.download, s, data.chain);
+    renderHistory(data.history || [], data.chain || null);
 
     // Keep polling while a worker is live.
     const shouldPoll = s.busy || s.phase === "aborting";
@@ -307,40 +313,138 @@
     return h[0].status === "aborted" || h[0].status === "failed";
   }
 
-  function renderDownload(pkg, s) {
+  // ----------------------------------------------------------- chain health
+  function chainPathHtml(chain) {
+    const nodes = (chain && chain.nodes) || [];
+    return nodes.map((n) => {
+      if (n.kind === "zero-disk") return `<span class="chain-node chain-zero">全零盘</span>`;
+      if (n.reason) {
+        const label = n.file ? `#${n.id} ${escapeHtml(n.file)}` : `#${n.id}`;
+        return `<span class="chain-node chain-broken" title="${escapeHtml(n.reason_text || "")}">✗ ${label}</span>`;
+      }
+      return `<span class="chain-node chain-ok-node" title="${escapeHtml(n.package || "")}">#${n.id}${n.file ? " " + escapeHtml(n.file) : ""}</span>`;
+    }).join('<span class="chain-arrow">→</span>');
+  }
+
+  function renderChain(chain) {
+    if (!chain) {
+      ui.chainBanner.className = "chain-banner chain-unknown";
+      ui.chainBanner.textContent = "包链状态不可用。";
+      ui.baselineHint.textContent = "";
+      return;
+    }
+    const latestId = chain.latest_success_id;
+    const lc = chain.latest_chain;
+    const defaultId = chain.default_id;
+
+    if (latestId == null) {
+      ui.chainBanner.className = "chain-banner chain-neutral";
+      ui.chainBanner.innerHTML =
+        "<strong>尚无成功备份。</strong> 首次开始将以全零盘（基准 #0）为基准导出全部脏块。";
+      ui.baselineHint.textContent = "当前无包链，自动策略等价于全零盘首备。";
+      return;
+    }
+
+    if (lc && lc.complete) {
+      const linkCount = lc.nodes.filter((n) => n.kind === "backup").length;
+      ui.chainBanner.className = "chain-banner chain-ok";
+      ui.chainBanner.innerHTML =
+        `<strong>最近成功备份 #${latestId} 的包链完整。</strong>` +
+        `链上 ${linkCount} 个登记 ZIP 均在，可从全零盘逐包还原。` +
+        `<div class="chain-path">${chainPathHtml(lc)}</div>`;
+      ui.baselineHint.textContent =
+        `自动策略：以 #${latestId} 为基准，按原脏标记语义导出增量。`;
+      return;
+    }
+
+    const missing = (lc && lc.missing) || [];
+    const missingHtml = missing.map((m) => {
+      const where = m.package
+        ? `登记路径 <code>${escapeHtml(m.package)}</code>`
+        : (m.reason_text || "登记记录缺失");
+      return `<li><strong>缺包 #${m.id}</strong>${m.file ? `（${escapeHtml(m.file)}）` : ""}：${where}。${escapeHtml(m.reason_text || "")}</li>`;
+    }).join("");
+
+    let guidance;
+    if (defaultId != null) {
+      guidance =
+        `<div class="chain-guidance">默认下载已改选为<strong>包链齐全的最新备份 #${defaultId}</strong>。` +
+        `要修复断链：在下方“重建基准”保持 <strong>自动</strong> 或选择 <strong>最近完整链 #${defaultId}</strong> 后点“开始备份”，` +
+        `新包将以 #${defaultId} 为实际基准，按块值差异补齐（含脏标记已清的差异）；也可选“全零盘”另起一条链。</div>`;
+      ui.baselineHint.textContent = `断链：自动/完整链策略将以 #${defaultId} 为实际基准做差异重建。`;
+    } else {
+      guidance =
+        `<div class="chain-guidance"><strong>当前没有任何包链完整的备份</strong>，默认下载不可用。` +
+        `请在“重建基准”选择<strong>全零盘</strong>后开始，导出全部非零块另起新链。</div>`;
+      ui.baselineHint.textContent = "无完整链：请选择“全零盘”另起新链。";
+    }
+
+    ui.chainBanner.className = "chain-banner chain-bad";
+    ui.chainBanner.innerHTML =
+      `<div class="chain-title">⚠ 最近一次成功备份 #${latestId} 的链上缺包，默认下载不会再给断链备份</div>` +
+      `<ul class="chain-missing">${missingHtml}</ul>` +
+      `<div class="chain-path">${chainPathHtml(lc)}</div>` +
+      guidance;
+  }
+
+  function renderDownload(pkg, s, chain) {
     if (pkg) {
+      const targetNote = chain && chain.latest_success_id != null &&
+        chain.default_id !== chain.latest_success_id
+        ? `（最新成功链已断，默认改选完整链 #${pkg.id}）`
+        : "";
       ui.downloadInfo.innerHTML =
-        `备份 #${pkg.id} · 基准 ${pkg.base_id === 0 ? "全零盘" : "#" + pkg.base_id} · ` +
-        `${pkg.exported_blocks} 块 · ${fmtBytes(pkg.package_bytes)} · 完成于 ${fmtTime(pkg.finished_at)}`;
-      ui.btnDownload.href = `/download?id=${pkg.id}`;
+        `默认目标：备份 #${pkg.id} · 基准 ${pkg.base_id === 0 ? "全零盘" : "#" + pkg.base_id} · ` +
+        `${pkg.exported_blocks} 块 · ${fmtBytes(pkg.package_bytes)} · 完成于 ${fmtTime(pkg.finished_at)} ` +
+        `<span class="muted">${targetNote}</span>`;
+      // The big button always hits the server-side default selector so the
+      // choice is always "newest backup with a complete registered chain".
+      ui.btnDownload.href = "/download";
       ui.btnDownload.classList.remove("disabled");
       ui.btnDownload.setAttribute("aria-disabled", "false");
     } else {
-      ui.downloadInfo.textContent = "暂无成功备份";
-      ui.btnDownload.href = "#";
+      ui.downloadInfo.textContent = chain && chain.latest_success_id != null
+        ? "没有包链齐全的备份可默认下载（见上方链诊断）"
+        : "暂无成功备份";
+      ui.btnDownload.href = "/download";
       ui.btnDownload.classList.add("disabled");
       ui.btnDownload.setAttribute("aria-disabled", "true");
     }
   }
 
-  function renderHistory(rows) {
+  function chainBadgeHtml(h, chain) {
+    if (h.status !== "success") return '<span class="chain-badge chain-na">—</span>';
+    const badge = chain && chain.chains ? chain.chains[String(h.id)] : null;
+    if (!badge) return '<span class="chain-badge chain-na">?</span>';
+    if (badge.complete) {
+      return '<span class="chain-badge chain-ok" title="该备份的整条登记包链完整">链完整</span>';
+    }
+    const ids = (badge.missing_ids || []).map((i) => `#${i}`).join(", ");
+    return `<span class="chain-badge chain-bad" title="链上缺失：${escapeHtml(ids)}">断链 缺${escapeHtml(ids)}</span>`;
+  }
+
+  function renderHistory(rows, chain) {
     if (!rows.length) {
-      ui.historyBody.innerHTML = `<tr><td colspan="9" class="muted">暂无记录</td></tr>`;
+      ui.historyBody.innerHTML = `<tr><td colspan="10" class="muted">暂无记录</td></tr>`;
       return;
     }
     ui.historyBody.innerHTML = rows.map((h) => {
       const base = h.base_id === 0 ? "全零盘" : `#${h.base_id}`;
       const note = h.error || (h.status === "success" ? "已发布增量包" : "—");
+      const fileInfo = chain && chain.files ? chain.files[String(h.id)] : null;
+      const dl = h.status === "success" && fileInfo && fileInfo.exists
+        ? ` <a class="row-dl" href="/download?id=${h.id}">下载</a>`
+        : "";
       return `<tr class="status-${h.status}">
         <td class="mono">#${h.id}</td>
         <td class="mono">${base}</td>
+        <td>${chainBadgeHtml(h, chain)}</td>
         <td>${h.status}</td>
         <td class="num">${h.exported_blocks}</td>
         <td class="mono">${fmtMs(h.export_ms)}</td>
-        <td class="mono">${fmtMs(h.disk_write_ms)}</td>
         <td class="mono">${h.peak_retained} 块 / ${fmtBytes(h.peak_retained_bytes)}</td>
         <td class="mono">${fmtBytes(h.peak_rss_bytes)}</td>
-        <td>${escapeHtml(String(note))}</td>
+        <td>${escapeHtml(String(note))}${dl}</td>
       </tr>`;
     }).join("");
   }
@@ -352,13 +456,19 @@
   }
 
   async function doStart(retry) {
-    let delay = Number(ui.delay.value) || 0;
+    const delay = Number(ui.delay.value) || 0;
+    const baseline = ui.baselineMode.value || "auto";
     try {
       await api("/api/backup/start", {
         method: "POST",
-        body: JSON.stringify({ delay_ms: delay, retry }),
+        body: JSON.stringify({ delay_ms: delay, retry, baseline }),
       });
-      statusMsg(retry ? "已重跑上次失败的备份（沿用原基准）。" : "备份已启动。", "ok");
+      statusMsg(
+        retry
+          ? "已重跑上次失败/中止的备份；基准按当前包链重新选择。"
+          : "备份已启动；实际基准号见备份记录与状态。",
+        "ok",
+      );
     } catch (err) {
       statusMsg(`无法启动：${err.message}`, "error");
     }
@@ -419,8 +529,13 @@
     try {
       await refreshStatus();
     } catch (e) { statusMsg(e.message, "error"); }
-    // Idle refresh of disk map so external writes are visible.
-    setInterval(() => { if (!state.lastStatus?.state?.busy) refreshDisk().catch(() => {}); }, 5000);
+    // Idle refresh of disk map and chain verdict so external writes and
+    // package loss/restore are reflected without a manual reload.
+    setInterval(() => {
+      if (state.lastStatus?.state?.busy) return;
+      refreshDisk().catch(() => {});
+      refreshStatus().catch(() => {});
+    }, 5000);
   }
 
   boot();

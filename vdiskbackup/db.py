@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS backups (
     package_sha     TEXT,
     package_bytes   INTEGER,
     exported_blocks INTEGER NOT NULL DEFAULT 0,
+    baseline_mode   TEXT NOT NULL DEFAULT 'dirty', -- dirty=window delta | diff=value rebuild
     export_ms       REAL,
     disk_write_ms   REAL,
     peak_retained   INTEGER NOT NULL DEFAULT 0, -- copies held outside live disk
@@ -149,6 +150,15 @@ class Store:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA)
+            # Lightweight migration for databases created before the chain
+            # repair feature recorded how the delta was frozen.
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(backups)")}
+            if "baseline_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE backups ADD COLUMN baseline_mode"
+                    " TEXT NOT NULL DEFAULT 'dirty'"
+                )
+            conn.commit()
         finally:
             conn.close()
         with self.tx() as conn:
@@ -250,8 +260,45 @@ class Store:
             ).fetchone()
         return dict(row) if row else None
 
-    def start_backup(self, *, retry_of: int | None = None) -> dict[str, Any]:
-        """Atomically create the attempt row and freeze the dirty delta."""
+    def start_backup(
+        self,
+        *,
+        base_id: int | None = None,
+        freeze: str = "dirty",
+        baseline_image: dict[int, bytes] | None = None,
+        retry_of: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically create the attempt row and freeze the export delta.
+
+        ``base_id`` is the *actual* baseline number chosen by the caller
+        (``0`` = all-zero disk).  When omitted the classic resolution is
+        used: newest successful backup or ``0``, with a dirty-block freeze.
+        Two freeze modes exist:
+
+        ``dirty``
+            Classic online semantics: every block with ``dirty=1`` at the
+            start instant is frozen and the flags are cleared.  Used while
+            the newest successful chain is complete.
+
+        ``diff``
+            Chain-repair rebuild: every block whose current body differs
+            from the reconstructed baseline image (a full 128-block image
+            built from the baseline chain's ZIPs, or all zeros for
+            ``base_id=0``) is frozen.  Blocks whose dirty flag was already
+            cleared by earlier successful backups -- including links whose
+            ZIPs later went missing -- are included whenever their value
+            still differs from the chosen baseline, so the new chain alone
+            reproduces the disk at this run's start.
+
+        In both modes the frozen bodies are the values at this transaction's
+        instant; writes committed afterwards set ``dirty`` again and belong
+        to the next attempt.
+        """
+        if freeze not in ("dirty", "diff"):
+            raise ValueError(f"unknown freeze mode: {freeze}")
+        if freeze == "diff" and baseline_image is None:
+            raise ValueError("diff freeze requires a reconstructed baseline image")
+
         with self.tx() as conn:
             running = conn.execute(
                 "SELECT id FROM backups WHERE status=?", (RUNNING,)
@@ -259,32 +306,36 @@ class Store:
             if running:
                 raise RuntimeError(f"backup {running['id']} is already running")
 
-            base = conn.execute(
-                "SELECT id FROM backups WHERE status=? ORDER BY id DESC LIMIT 1", (SUCCESS,)
-            ).fetchone()
-            base_id = base["id"] if base else 0
-
-            if retry_of is not None:
-                prior = conn.execute(
-                    "SELECT base_id, status FROM backups WHERE id=?", (retry_of,)
+            if base_id is None:
+                base_row = conn.execute(
+                    "SELECT id FROM backups WHERE status=? ORDER BY id DESC LIMIT 1",
+                    (SUCCESS,),
                 ).fetchone()
-                if prior is None:
-                    raise KeyError(retry_of)
-                if prior["status"] not in (ABORTED, FAILED):
-                    raise ValueError("only an aborted or failed backup can be retried")
-                base_id = prior["base_id"]
+                base_id = base_row["id"] if base_row else 0
 
-            dirty = conn.execute(
-                "SELECT id, body, rev FROM disk_blocks WHERE dirty=1 ORDER BY id"
-            ).fetchall()
+            if freeze == "diff":
+                live_rows = conn.execute(
+                    "SELECT id, body, rev FROM disk_blocks ORDER BY id"
+                ).fetchall()
+                chosen = [
+                    r for r in live_rows
+                    if bytes(r["body"]) != bytes(
+                        baseline_image.get(int(r["id"]), ZERO_BLOCK)
+                    )
+                ]
+            else:
+                chosen = conn.execute(
+                    "SELECT id, body, rev FROM disk_blocks WHERE dirty=1 ORDER BY id"
+                ).fetchall()
+
             now = time.time()
             cur = conn.execute(
-                "INSERT INTO backups(base_id, status, started_at, exported_blocks)"
-                " VALUES (?,?,?,?)",
-                (base_id, RUNNING, now, len(dirty)),
+                "INSERT INTO backups(base_id, baseline_mode, status, started_at,"
+                " exported_blocks) VALUES (?,?,?,?,?)",
+                (base_id, freeze, RUNNING, now, len(chosen)),
             )
             new_id = cur.lastrowid
-            for r in dirty:
+            for r in chosen:
                 conn.execute(
                     "INSERT INTO backup_items(backup_id, block_id, body) VALUES (?,?,?)",
                     (new_id, r["id"], sqlite3.Binary(r["body"])),
@@ -296,6 +347,7 @@ class Store:
                 )
         result = self.backup_by_id(new_id)
         assert result is not None
+        result["retry_of"] = retry_of
         return result
 
     def backup_item_count(self, backup_id: int) -> int:
@@ -399,8 +451,8 @@ class Store:
     def history(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.q() as conn:
             rows = conn.execute(
-                "SELECT id, base_id, status, started_at, finished_at, error,"
-                " exported_blocks, export_ms, disk_write_ms, peak_retained,"
+                "SELECT id, base_id, baseline_mode, status, started_at, finished_at,"
+                " error, exported_blocks, export_ms, disk_write_ms, peak_retained,"
                 " peak_retained_bytes, peak_rss_bytes, paused_total_ms,"
                 " package, package_bytes, package_sha"
                 " FROM backups ORDER BY id DESC LIMIT ?",

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import BLOCK_COUNT, BLOCK_SIZE, ABORTED, FAILED, SUCCESS, Store
+from . import chain
 
 BATCH_BLOCKS = 4
 
@@ -53,6 +54,10 @@ class RunState:
     current_block: int | None = None
     delay_ms: int = 0
     retry_of: int | None = None
+    base_id: int | None = None          # actual baseline recorded for this attempt
+    baseline_mode: str | None = None    # dirty | diff
+    baseline_strategy: str | None = None
+    plan_message: str | None = None
     started_at: float | None = None
     # Extra copies of old 4 KiB blocks retained in memory during the export
     # (the frozen snapshot is not in RAM; batches are).
@@ -115,13 +120,18 @@ class BackupManager:
         with self._lock:
             s = self.state
             latest = self.store.backup_by_id(s.backup_id) if s.backup_id else None
-            download = self.store.previous_package()
+            chain_info = chain.analyze(self.store)
+            download = chain_info["default"]
             last_ok = self.store.last_successful()
             snapshot = {
                 "backup_id": s.backup_id,
                 "phase": s.phase,
                 "busy": self.busy(),
                 "retry_of": s.retry_of,
+                "base_id": s.base_id,
+                "baseline_mode": s.baseline_mode,
+                "baseline_strategy": s.baseline_strategy,
+                "plan_message": s.plan_message,
                 "total_blocks": s.total,
                 "exported_blocks": s.done,
                 "current_block": s.current_block,
@@ -144,11 +154,20 @@ class BackupManager:
             "state": snapshot,
             "latest_backup": latest,
             "last_success": last_ok,
+            # Default download target: newest successful backup whose whole
+            # registered chain exists; None when no chain is complete.
             "download": download,
+            "chain": chain_info,
         }
 
     # -------------------------------------------------------------- control
-    def start(self, *, delay_ms: int = 0, retry: bool = False) -> dict[str, Any]:
+    def start(
+        self,
+        *,
+        delay_ms: int = 0,
+        retry: bool = False,
+        baseline: str | int | None = None,
+    ) -> dict[str, Any]:
         if delay_ms < 0 or delay_ms > 60_000:
             raise ValueError("delay must be between 0 and 60000 ms")
         with self._lock:
@@ -158,7 +177,26 @@ class BackupManager:
             if retry:
                 attempt = self._newest_retryable()
                 retry_of = attempt["id"]
-            backup = self.store.start_backup(retry_of=retry_of)
+
+            # Chain verdict is computed from registered package paths only;
+            # this reads the filesystem but holds no DB write lock, so block
+            # writes keep committing while the chain is being inspected.
+            chain_info = chain.analyze(self.store)
+            plan = chain.resolve_plan(
+                chain_info, baseline=baseline, retry_of=retry_of
+            )
+
+            baseline_image: dict[int, bytes] | None = None
+            if plan.freeze == "diff":
+                rows = chain.all_backup_rows(self.store)
+                baseline_image = chain.reconstruct_image(plan.base_id, rows)
+
+            backup = self.store.start_backup(
+                base_id=plan.base_id,
+                freeze=plan.freeze,
+                baseline_image=baseline_image,
+                retry_of=retry_of,
+            )
             self._pause.clear()
             self._abort.clear()
             self.state = RunState(
@@ -167,10 +205,14 @@ class BackupManager:
                 total=backup["exported_blocks"],
                 delay_ms=int(delay_ms),
                 retry_of=retry_of,
+                base_id=backup["base_id"],
+                baseline_mode=backup.get("baseline_mode", plan.freeze),
+                baseline_strategy=plan.strategy,
+                plan_message=plan.message,
+                message=plan.message,
                 started_at=time.time(),
                 rss_start_bytes=_peak_rss_bytes(),
                 peak_rss_bytes=_peak_rss_bytes(),
-                message="running",
             )
             t = threading.Thread(target=self._run, args=(backup["id"],), daemon=True,
                                  name=f"backup-{backup['id']}")
